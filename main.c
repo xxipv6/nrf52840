@@ -2435,13 +2435,15 @@ static void reset_reason_capture(void)
 
 static void watchdog_init(void)
 {
-    /* CONFIG.SLEEP=1 pauses the watchdog while the CPU sleeps in WFI, so an
-       idle receiver does not reset itself, while a hung awake main loop does.
+    /* CONFIG.SLEEP=0 (Pause) pauses the watchdog while the CPU sleeps in WFI,
+       so an idle receiver does not reset itself, while a hung awake main loop
+       does. (SLEEP=1 means Run — the old value let the device watchdog-reset
+       whenever it entered WFI with no radio/UART interrupts.)
        Feeding uses reload task RR[0] with the required magic value. */
     WDT_INTENCLR = 0xFFFFFFFFUL;
     WDT_EVENTS_TIMEOUT = 0;
     WDT_CRV = WDT_TIMEOUT_CRV;
-    WDT_CONFIG = 1UL;
+    WDT_CONFIG = 0UL;
     WDT_RREN = 1UL;
     WDT_TASKS_START = 1UL;
     WDT_RR(0) = WDT_RELOAD_MAGIC;
