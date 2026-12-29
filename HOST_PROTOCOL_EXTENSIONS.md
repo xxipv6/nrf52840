@@ -576,3 +576,18 @@ RAM buffer `[payload_len][(pid<<1)|ack_req][payload]`. Scheduled mode emits
   responses; new IDs are accepted as valid unknown packets by `Packet.py`.
 - Watchdog: 4 s timeout, pauses only while the CPU is in WFI sleep, fed from
   the main loop via the WDT RR[0] reload task. A hung awake main loop resets.
+
+## Connection following timing & session reset notes
+
+- Advertising response/CONNECT_IND listen window (`adv_schedule_window`): RX is
+  opened via PPI at `CC1 + 95 us` and only times out via PPI disable at
+  `CC1 + 800 us` (the earlier `CC1 + 196 us` cutoff fired before a full
+  T_IFS-spaced `CONNECT_IND` could finish on air). Normal `END_DISABLE` still
+  closes the radio immediately on packet END.
+- Connection data windows: CC0 is now only a fallback timeout sized past a
+  maximum-size PDU (`we + 2400 us` 1M / `we + 1300 us` 2M for event windows;
+  `end_est + 2600 us` 1M / `end_est + 1400 us` 2M for intra-event reply slots).
+  CC2 RX-enable offsets are unchanged. Absolute anchor timing is unchanged.
+- Starting scan, starting follow, and `GO_IDLE` (`0xFE`) now drop queued capture
+  reports and unqueued UART TX bytes so a new session does not receive stale
+  reports from a previous capture mode.

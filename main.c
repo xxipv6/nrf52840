@@ -1024,9 +1024,14 @@ static void adv_hop_and_listen(uint8_t st)
 
 static void adv_schedule_window(uint32_t cc1_raw, uint8_t next_state)
 {
+    /* Open RX at CC1+95 us (ready well before T_IFS = 150 us). CC0 is only a
+       no-response timeout: it must stay well past the end of a full CONNECT_IND
+       (39 octets air time ~ 312 us, ending around CC1+461) or max SCAN_RSP
+       (~CC1+520). SHORTS END_DISABLE already disables the radio at packet END.
+       The old CC0 = CC1+196 cut the receiver off ~55 us into the packet. */
     arm_rx_buffer();
-    timer_set_cc(2, cc1_raw + 95UL);   /* (CC1 - 9) + 104 */
-    timer_set_cc(0, cc1_raw + 196UL);  /* (CC1 - 9) + 205 */
+    timer_set_cc(2, cc1_raw + 95UL);
+    timer_set_cc(0, cc1_raw + 800UL);
     ppi_enable_window();
     radio_state = next_state;
 }
@@ -1927,10 +1932,13 @@ static void conn_schedule_event_from_timing(void)
     radio_apply_data_phy(phy);
     timing_get_window(&ws, &we);
     cc2 = ws - 40UL;
+    /* CC0 is a fallback timeout for "no packet completed in this event". A full
+       data PDU (up to 251 B payload: 256 octets on air = ~2048 us at 1M, ~1024 us
+       at 2M) must be allowed to finish via SHORTS END_DISABLE before CC0 fires. */
     if (phy == 2U) {
-        cc0 = we + 24UL + 5UL;
+        cc0 = we + 1300UL;
     } else {
-        cc0 = we + 40UL + 9UL;
+        cc0 = we + 2400UL;
     }
     if (conn.active && conn_tx_pending == TX_MODE_CONN_ANCHOR) {
         /* Transmit our queued PDU at the connection event anchor (master
@@ -1942,6 +1950,7 @@ static void conn_schedule_event_from_timing(void)
         return;
     }
     arm_rx_buffer();
+    ppi_disable_timer_channels();
     timer_clear_compare_events();
     timer_set_cc(2, cc2);
     timer_set_cc(0, cc0);
@@ -2088,11 +2097,14 @@ static void handle_data_packet(uint32_t cc0, uint32_t cc1, int crc_ok, uint8_t r
         radio_state = ST_CONN_TX_AFTER_RX;
         return;
     }
+    /* Open RX at end_est + 104 us (before T_IFS = 150 us) and only use CC0 as a
+       fallback timeout past a maximum-size reply PDU; never cut a packet that
+       is still on air. Absolute anchor timing keeps the next event on schedule. */
     cc2 = end_est + 104UL;
     if (next_phy == 2U) {
-        cc0_close = end_est + 180UL + 5UL;
+        cc0_close = end_est + 1400UL;
     } else {
-        cc0_close = end_est + 196UL + 9UL;
+        cc0_close = end_est + 2600UL;
     }
     arm_rx_buffer();
     timer_set_cc(2, cc2);
@@ -2119,11 +2131,14 @@ static void conn_tx_complete_resume_rx(uint32_t cc1_end_raw)
         next_phy = 1U;
     }
     radio_apply_data_phy(next_phy);
+    /* Open RX at end_est + 104 us (before T_IFS = 150 us) and only use CC0 as a
+       fallback timeout past a maximum-size reply PDU; never cut a packet that
+       is still on air. Absolute anchor timing keeps the next event on schedule. */
     cc2 = end_est + 104UL;
     if (next_phy == 2U) {
-        cc0_close = end_est + 180UL + 5UL;
+        cc0_close = end_est + 1400UL;
     } else {
-        cc0_close = end_est + 196UL + 9UL;
+        cc0_close = end_est + 2600UL;
     }
     arm_rx_buffer();
     timer_clear_compare_events();
@@ -2517,11 +2532,25 @@ static void stop_radio_main(void)
     radio_state = ST_IDLE;
 }
 
+/* Call with interrupts locked when starting/stopping a BLE capture session:
+   discard queued capture reports and not-yet-transmitted UART TX bytes so the
+   new session does not receive stale packets from the previous mode. At most
+   one <=64 B DMA chunk already in flight can drain; SLIP framing resyncs on
+   the next SLIP_START byte. */
+static void drop_stale_ble_reports_locked(void)
+{
+    uint16_t rt = report_tail;
+    uint16_t tt = tx_tail;
+    report_head = rt;
+    tx_head = tt;
+}
+
 static void start_scan_main(void)
 {
     uint32_t primask = irq_lock();
     stop_radio_main();
     proto_queue_clear();
+    drop_stale_ble_reports_locked();
     proto_mode = PROTO_BLE;
     board_conn_indicator(0);
     session_accepted = 0U;
@@ -2539,6 +2568,7 @@ static void start_follow_main(void)
     uint32_t primask = irq_lock();
     stop_radio_main();
     proto_queue_clear();
+    drop_stale_ble_reports_locked();
     proto_mode = PROTO_BLE;
     board_conn_indicator(0);
     session_accepted = 0U;
@@ -2957,6 +2987,7 @@ static void host_handle_frame(const uint8_t *f, uint16_t len)
             board_conn_indicator(0);
             stop_radio_main();
             proto_queue_clear();
+            drop_stale_ble_reports_locked();
             irq_unlock(primask);
         }
         break;
