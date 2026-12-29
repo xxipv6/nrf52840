@@ -869,6 +869,9 @@ static void clear_radio_events(void)
     RADIO_EVENTS_BCMATCH = 0;
     RADIO_EVENTS_CRCOK = 0;
     RADIO_EVENTS_CRCERROR = 0;
+    RADIO_EVENTS_TXREADY = 0;
+    RADIO_EVENTS_RXREADY = 0;
+    RADIO_EVENTS_PHYEND = 0;
 }
 
 static void radio_init(void)
@@ -2393,16 +2396,16 @@ void RADIO_IRQHandler(void)
     if (RADIO_EVENTS_RSSIEND)  { evmask |= 0x80U; }
 
     has_end = (evmask & 0x08U) != 0;
-    /* BLE reports CRC validity via CRCSTATUS; 802.15.4/ESB use the CRCOK
-       event. Do not OR them together: CRCSTATUS is not updated in non-BLE
-       modes, so a stale BLE value of 1 could mark a CRC-error 802.15.4/ESB
-       packet as valid. */
+    /* BLE and ESB report CRC validity via CRCSTATUS; 802.15.4 uses the CRCOK
+       event (as in nrf_802154). Do not OR them together: CRCSTATUS is not
+       updated in 802.15.4 mode, so a stale BLE value of 1 could mark a
+       CRC-error 802.15.4 packet as valid. */
     {
         uint32_t mode = RADIO_MODE;
-        if (mode == 3UL || mode == 4UL) {
-            crc_ok = (RADIO_CRCSTATUS == 1UL) ? 1 : 0;
-        } else {
+        if (mode == RADIO_MODE_154) {
             crc_ok = (RADIO_EVENTS_CRCOK != 0UL) ? 1 : 0;
+        } else {
+            crc_ok = (RADIO_CRCSTATUS == 1UL) ? 1 : 0;
         }
     }
     rssi = (uint8_t)RADIO_RSSISAMPLE;
@@ -2492,6 +2495,14 @@ static void selftest_boot(void)
 /* -------------------------------------------------------------------------- */
 /* Host command handling                                                      */
 /* -------------------------------------------------------------------------- */
+/* Drop queued multi-protocol reports (protocol switch / new session). */
+static void proto_queue_clear(void)
+{
+    proto_head = 0U;
+    proto_tail = 0U;
+    proto_last_end = 0U;
+}
+
 static void stop_radio_main(void)
 {
     tx_after_rx_armed = 0U;
@@ -2508,6 +2519,7 @@ static void start_scan_main(void)
 {
     uint32_t primask = irq_lock();
     stop_radio_main();
+    proto_queue_clear();
     proto_mode = PROTO_BLE;
     board_conn_indicator(0);
     session_accepted = 0U;
@@ -2524,6 +2536,7 @@ static void start_follow_main(void)
 {
     uint32_t primask = irq_lock();
     stop_radio_main();
+    proto_queue_clear();
     proto_mode = PROTO_BLE;
     board_conn_indicator(0);
     session_accepted = 0U;
@@ -2555,10 +2568,10 @@ static void radio_154_set_channel(uint8_t ch)
 
 static void radio_configure_154(uint8_t ch, uint8_t dbm_byte)
 {
-    RADIO_MODE = 7UL;                      /* IEEE 802.15.4-2006 250 kbit/s */
-    RADIO_PCNF0 = 0UL;
-    RADIO_PCNF1 = 127UL;                   /* MAXLEN=127, no whitening */
-    RADIO_CRCCNF = 0x00000302UL;           /* LEN=2, SKIPADDR=IEEE802154(3) */
+    RADIO_MODE = RADIO_MODE_154;           /* IEEE 802.15.4-2006 250 kbit/s */
+    RADIO_PCNF0 = 0x06000008UL;            /* LFLEN=8, PLEN=32bitZero, CRCINC=Include */
+    RADIO_PCNF1 = 127UL;                   /* MAXLEN=127, no whitening, BALEN=0 */
+    RADIO_CRCCNF = 0x00000202UL;           /* LEN=2, SKIPADDR=IEEE802154 */
     RADIO_CRCPOLY = 0x00011021UL;          /* CRC-16 CCITT */
     RADIO_CRCINIT = 0UL;
     RADIO_SFD = 0xA7UL;
@@ -2566,7 +2579,8 @@ static void radio_configure_154(uint8_t ch, uint8_t dbm_byte)
     RADIO_RXADDRESSES = 1UL;
     RADIO_DACNF = 0UL;
     RADIO_DATAWHITEIV = 0UL;
-    RADIO_SHORTS = RADIO_SHORTS_BASE;
+    /* Default to TX shortcuts; arm_154_listen switches to RX shortcuts. */
+    RADIO_SHORTS = RADIO_SHORTS_154_TX;
     RADIO_MODECNF0 = 1UL;
     RADIO_TXPOWER = tx_power_reg(dbm_byte);
     radio_154_set_channel(ch);
@@ -2591,7 +2605,12 @@ static uint32_t esb_bswap32(uint32_t v)
 /* ESB DPL framing per Nordic nrf_esb:
    PCNF0 LFLEN=6, S0LEN=0, S1LEN=3; PCNF1 big-endian, no whitening,
    BALEN=addr_len-1, STATLEN=0, MAXLEN=32; CRC16 CCITT init 0xFFFF.
-   RAM buffer: [length][S1 = pid<<1 | ack_req][payload]. */
+   RAM buffer: [length][S1 = pid<<1 | ack_req][payload].
+   addr[] is in on-air byte order (addr[0] = first byte transmitted). nrf_esb's
+   base_addr_p0 is big-endian (its byte 0 is transmitted last within the base),
+   so the base part addr[0..addr_len-2] is reversed before the nrf_esb
+   bytewise_bit_swap/bswap conversion; the prefix (addr[addr_len-1]) is the
+   last on-air byte and is used as-is by bytewise_bit_swap. */
 static void radio_configure_esb(uint8_t addr_len, const uint8_t addr[5],
                                 uint8_t ch, uint8_t dbm_byte)
 {
@@ -2608,7 +2627,7 @@ static void radio_configure_esb(uint8_t addr_len, const uint8_t addr[5],
         ch = 100U;
     }
     for (i = 0; i < (uint8_t)(addr_len - 1U); i++) {
-        base |= (uint32_t)addr[i] << (8U * i);
+        base |= (uint32_t)addr[(uint8_t)(addr_len - 2U - i)] << (8U * i);
     }
     prefix = (uint32_t)addr[addr_len - 1U];
 
@@ -2628,7 +2647,7 @@ static void radio_configure_esb(uint8_t addr_len, const uint8_t addr[5],
     RADIO_CRCINIT = 0x0000FFFFUL;
     RADIO_DACNF = 0UL;
     RADIO_DATAWHITEIV = 0UL;
-    RADIO_SHORTS = RADIO_SHORTS_BASE;
+    RADIO_SHORTS = RADIO_SHORTS_ESB_BASE;
     RADIO_MODECNF0 = 1UL;
     RADIO_TXPOWER = tx_power_reg(dbm_byte);
     RADIO_FREQUENCY = (uint32_t)ch;        /* 2400 + ch MHz (ch 0..100) */
@@ -2640,6 +2659,7 @@ static void radio_configure_esb(uint8_t addr_len, const uint8_t addr[5],
 static void arm_154_listen(uint8_t ch)
 {
     radio_154_set_channel(ch);
+    RADIO_SHORTS = RADIO_SHORTS_154_RX;
     RADIO_PACKETPTR = (uint32_t)proto_rx_buf;
     ppi_enable_timeout_only();
     timer_clear_compare_events();
@@ -2656,6 +2676,7 @@ static void arm_esb_listen(uint8_t ch)
     }
     RADIO_FREQUENCY = (uint32_t)ch;
     radio_channel = ch;
+    RADIO_SHORTS = RADIO_SHORTS_ESB_BASE;
     RADIO_PACKETPTR = (uint32_t)proto_rx_buf;
     ppi_enable_timeout_only();
     timer_clear_compare_events();
@@ -2682,6 +2703,7 @@ static void proto_stop_for_tx(void)
     target_known = 0;
     board_conn_indicator(0);
     stop_radio_main();
+    proto_queue_clear();
 }
 
 /* Configure and optionally start multi-protocol capture.
@@ -2742,11 +2764,13 @@ static uint8_t proto_start_capture(uint8_t proto, uint8_t mode, uint8_t ch,
         }
         if (mode == PROTO_MODE_STOP || proto == PROTO_BLE) {
             stop_radio_main();
+            proto_queue_clear();
             irq_unlock(pm);
             return 0U;
         }
         stop_radio_main();
         proto_reset_session();
+        proto_queue_clear();
         if (proto == PROTO_154) {
             uint8_t start_ch = (mode == PROTO_MODE_FIXED) ? ch : 11U;
             proto_154_flags = flags;
@@ -2930,6 +2954,7 @@ static void host_handle_frame(const uint8_t *f, uint16_t len)
             capture_stop_pending = 0U;
             board_conn_indicator(0);
             stop_radio_main();
+            proto_queue_clear();
             irq_unlock(primask);
         }
         break;

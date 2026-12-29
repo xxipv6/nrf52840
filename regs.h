@@ -63,6 +63,9 @@
 #define RADIO_EVENTS_BCMATCH      REG32(RADIO_BASE + 0x128UL)
 #define RADIO_EVENTS_CRCOK        REG32(RADIO_BASE + 0x130UL)
 #define RADIO_EVENTS_CRCERROR     REG32(RADIO_BASE + 0x134UL)
+#define RADIO_EVENTS_TXREADY      REG32(RADIO_BASE + 0x154UL)
+#define RADIO_EVENTS_RXREADY      REG32(RADIO_BASE + 0x158UL)
+#define RADIO_EVENTS_PHYEND       REG32(RADIO_BASE + 0x16CUL)
 
 #define RADIO_SHORTS              REG32(RADIO_BASE + 0x200UL)
 #define RADIO_INTENSET            REG32(RADIO_BASE + 0x304UL)
@@ -71,7 +74,7 @@
 #define RADIO_CRCSTATUS           REG32(RADIO_BASE + 0x400UL)
 #define RADIO_RXMATCH             REG32(RADIO_BASE + 0x408UL)
 #define RADIO_RXCRC               REG32(RADIO_BASE + 0x40CUL)
-#define RADIO_SFD                 REG32(RADIO_BASE + 0x410UL)
+#define RADIO_SFD                 REG32(RADIO_BASE + 0x660UL)
 
 #define RADIO_PACKETPTR           REG32(RADIO_BASE + 0x504UL)
 #define RADIO_FREQUENCY           REG32(RADIO_BASE + 0x508UL)
@@ -217,7 +220,17 @@
 
 /* RADIO shortcuts: READY_START | END_DISABLE | ADDRESS_RSSISTART */
 #define RADIO_SHORTS_BASE         ((1UL << 0) | (1UL << 1) | (1UL << 4))
+/* ESB (legacy 1Mbit) follows nrf_esb: READY_START | END_DISABLE |
+   ADDRESS_RSSISTART | DISABLED_RSSISTOP */
+#define RADIO_SHORTS_ESB_BASE     ((1UL << 0) | (1UL << 1) | (1UL << 4) | (1UL << 8))
+/* IEEE 802.15.4 follows nrf_802154: RXREADY_START (bit19) for RX;
+   TXREADY_START (bit18) + PHYEND_DISABLE (bit20) for TX. */
+#define RADIO_SHORTS_154_RX       ((1UL << 19) | (1UL << 1) | (1UL << 4))
+#define RADIO_SHORTS_154_TX       ((1UL << 18) | (1UL << 20))
 #define RADIO_INT_DISABLED        (1UL << 4)
+/* RADIO.MODE value for IEEE 802.15.4-2006 250 kbit/s (0xF; 0=Nrf_1Mbit,
+   1=Nrf_2Mbit, 3=Ble_1Mbit, 4=Ble_2Mbit). */
+#define RADIO_MODE_154            15UL
 
 /* RADIO PCNF0 values */
 #define RADIO_PCNF0_ADV           0x00020106UL /* LFLEN=6, S0LEN=1, S1LEN=2 */

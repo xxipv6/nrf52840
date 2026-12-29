@@ -419,8 +419,10 @@ modes with one command. Request:
 
 Auto-scan (`mode=2`): 802.15.4 hops channels 11..26 with a 15 ms dwell per
 channel (after each received frame it reports and hops immediately); ESB hops
-channels 0..100 with a 10 ms dwell. Starting capture stops any active BLE
-follow/connection (EV_DISCONNECTED reason 0) and resets the session
+channels 0..100 with a 10 ms dwell. Starting capture or stopping it/GO_IDLE
+discards any pending new-protocol reports from the previous session, so events
+from an old protocol cannot leak after a switch. Starting capture stops any
+active BLE follow/connection (EV_DISCONNECTED reason 0) and resets the session
 report counter / capture limit state. The default TX power from `[3]` is also
 stored for later TX commands when provided (`!= 0x7F`).
 
@@ -443,12 +445,17 @@ Response:
 ## 0x60 EVENT_154 (16 B header + MAC frame) — IEEE 802.15.4 report
 
 Emitted for every received 802.15.4 frame (including CRC-failed frames; check
-`flags bit0`). RADIO 802.15.4 mode: `MODE=7`, `PCNF0=0`, `PCNF1=127`,
-`CRCCNF=0x302` (LEN=2, SKIPADDR=IEEE802154), `CRCPOLY=0x11021`, `CRCINIT=0`,
-`SFD=0xA7`, no whitening. Frequency = 2405 + 5*(ch-11) MHz. RX RAM buffer
-starts with PHR; the report strips the 2-byte FCS and carries the MAC frame
-(FCF, sequence number, addressing fields, payload) so the host/AI can parse
-Zigbee NWK/APS/ZCL or Thread 6LoWPAN/MLE directly.
+`flags bit0`). RADIO 802.15.4 mode: `MODE=15` (Ieee802154_250Kbit; not 7),
+`PCNF0=0x06000008` (LFLEN=8,
+PLEN=32bitZero, CRCINC=Include), `PCNF1=127`, `CRCCNF=0x202` (LEN=2,
+SKIPADDR=IEEE802154), `CRCPOLY=0x11021`, `CRCINIT=0`, `SFD=0xA7` (register
+offset 0x660), no whitening. RX SHORTS = `RXREADY_START | END_DISABLE |
+ADDRESS_RSSISTART` (0x80012); TX SHORTS = `TXREADY_START | PHYEND_DISABLE`
+(0x140000). CRC validity is taken from `EVENTS_CRCOK`. Frequency =
+2405 + 5*(ch-11) MHz. RX RAM buffer starts with PHR; the report strips the
+2-byte FCS and carries the MAC frame (FCF, sequence number, addressing fields,
+payload) so the host/AI can parse Zigbee NWK/APS/ZCL or Thread 6LoWPAN/MLE
+directly.
 
 ```
 [0]     proto = 1
@@ -473,10 +480,14 @@ reports share `reports_accepted`/`reports_sent` and `session_accepted`, and
 ESB DPL framing per Nordic nrf_esb: `MODE=0` (Nrf_1Mbit), `PCNF0=0x00030006`
 (LFLEN=6, S0LEN=0, S1LEN=3), `PCNF1=0x01000000 | ((addr_len-1)<<16) | 32`
 (ENDIAN=Big, whitening off), `CRCCNF=2` (CRC16 over address), `CRCPOLY=0x11021`,
-`CRCINIT=0xFFFF`. RAM buffer layout `[length][S1 = (pid<<1)|ack_req][payload]`.
-Address registers match Nordic nrf_esb conversion (`BASE0 =
-bswap32(bytewise_bit_swap(base))`, `PREFIX0 = bytewise_bit_swap(prefix)`,
-base = address bytes 0..addr_len-2 LSB-first, prefix = byte addr_len-1).
+`CRCINIT=0xFFFF`, SHORTS = `READY_START | END_DISABLE | ADDRESS_RSSISTART |
+DISABLED_RSSISTOP` (0x113). CRC validity is taken from `CRCSTATUS`.
+RAM buffer layout `[length][S1 = (pid<<1)|ack_req][payload]`.
+`esb_addr[]` in the host protocol is in on-air order (byte 0 first). The
+firmware converts it like nrf_esb: base = reverse(addr[0..addr_len-2]) then
+`BASE0 = bswap32(bytewise_bit_swap(base))`; prefix = addr[addr_len-1] then
+`PREFIX0 = bytewise_bit_swap(prefix)`. Example: on-air `55 44 33 22 11` maps
+to nrf_esb `base_addr_p0 = {22,33,44,55}` and `prefix = 0x11`.
 Frequency = 2400 + channel MHz (channel 0..100).
 
 ```
