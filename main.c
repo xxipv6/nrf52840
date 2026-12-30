@@ -79,14 +79,25 @@ void __aeabi_memclr8(void *dst, size_t n) { (void)memset(dst, 0, n); }
 #define TX_RING_SIZE            32768U
 #define TX_RING_MASK            (TX_RING_SIZE - 1U)
 /* Keep TX DMA chunks small: uart_tx_start_next() refills the staging buffer
- * from inside UARTE0_IRQHandler, and RX must be serviced within one byte time
- * (10 us at 1 Mbaud) because RXD.MAXCNT is 1. A 512-byte refill copy takes
- * longer than that and caused RX bytes to be overwritten/lost whenever a TX
- * chunk boundary coincided with a host command byte. */
-#define TX_CHUNK                64U
+ * from inside UARTE0_IRQHandler.  With the 2-byte ping-pong RX buffers the
+ * CPU has about 20 us at 1 Mbaud before an incoming byte overwrites the
+ * previous one; a 64-byte refill copy can approach that budget when an ENDTX
+ * interrupt coincides with a host command burst.  16 bytes keeps the refill
+ * work a few microseconds. */
+#define TX_CHUNK                16U
+/* Raw RX bytes are staged in this ring from the UARTE ISR and parsed by the
+ * main loop.  Decoupling the ISR from SLIP parsing keeps the per-byte ENDRX
+ * handler well under one 1 Mbaud byte time (10 us). */
+#define RX_RING_SIZE            512U
+#define RX_RING_MASK            (RX_RING_SIZE - 1U)
 #define CMD_QDEPTH              8U
-#define CMD_QMAX                136U
-#define SLIP_MAX                136U
+/* Full host command frame capacity (6-byte frame header included).  274 B
+ * is the largest command built by the host: REQ_TX_RAW with a 251-byte BLE
+ * PDU payload (6 + 17 + 251).  Host frames with payload <=255 use proto-1
+ * framing (single-byte payload length); larger frames use proto-2 host
+ * framing (16-bit payload length) to match this buffer. */
+#define CMD_QMAX                274U
+#define SLIP_MAX                274U
 #define EVENT_QDEPTH            8U
 #define EVENT_QMASK             (EVENT_QDEPTH - 1U)
 #define EVENT_PAYLOAD_LEN       32U
@@ -299,7 +310,16 @@ static void proto_enqueue_report(uint8_t proto, uint8_t flags, uint8_t rssi,
 /* -------------------------------------------------------------------------- */
 /* UART + SLIP                                                                */
 /* -------------------------------------------------------------------------- */
-static volatile uint8_t  uart_rx_byte __attribute__((aligned(4)));
+/* Two 1-byte EasyDMA landing buffers used in ping-pong.  The nRF52840 UARTE
+ * RXD.PTR/MAXCNT registers are double-buffered: UARTE0_IRQHandler reads the
+ * buffer that just filled and queues it for the byte after next, while the
+ * previously queued buffer receives the byte currently on the wire.  This
+ * gives the CPU two byte times (20 us at 1 Mbaud) of slack per interrupt
+ * instead of one. */
+static volatile uint8_t  rx_dma_buf[2] __attribute__((aligned(4)));
+static volatile uint8_t  rx_buf_idx;
+static uint8_t           rx_ring[RX_RING_SIZE];
+static volatile uint16_t rx_head, rx_tail;
 static uint8_t           tx_ring[TX_RING_SIZE];
 static volatile uint16_t tx_head, tx_tail;
 static volatile uint8_t  tx_dma[2][TX_CHUNK] __attribute__((aligned(4)));
@@ -503,7 +523,8 @@ static void uart_apply(uint32_t baud_reg)
     UARTE_BAUDRATE = baud_reg;
     UARTE_SHORTS = (1UL << 5);  /* ENDRX_STARTRX */
 
-    UARTE_RXD_PTR = (uint32_t)&uart_rx_byte;
+    rx_buf_idx = 0;
+    UARTE_RXD_PTR = (uint32_t)&rx_dma_buf[0];
     UARTE_RXD_MAXCNT = 1UL;
     UARTE_TXD_PTR = (uint32_t)&tx_dma[0][0];
     UARTE_TXD_MAXCNT = 0UL;
@@ -511,11 +532,13 @@ static void uart_apply(uint32_t baud_reg)
     UARTE_EVENTS_ENDRX = 0;
     UARTE_EVENTS_ENDTX = 0;
     UARTE_EVENTS_ERROR = 0;
+    UARTE_EVENTS_RXSTARTED = 0;
     UARTE_EVENTS_TXSTOPPED = 0;
     UARTE_ERRORSRC = 0xFFFFFFFFUL;
 
     UARTE_INTEN = 0;
-    UARTE_INTENSET = (1UL << 4) | (1UL << 8) | (1UL << 9); /* ENDRX | ENDTX | ERROR */
+    /* ENDRX | ENDTX | ERROR | RXSTARTED */
+    UARTE_INTENSET = (1UL << 4) | (1UL << 8) | (1UL << 9) | (1UL << 19);
 
     NVIC_ICPR0 = (1UL << 2); /* drop any stale UARTE IRQ before starting RX */
     UARTE_ENABLE = UARTE_ENABLE_ON;
@@ -526,6 +549,8 @@ static void uart_apply(uint32_t baud_reg)
     tx_head = 0;
     tx_tail = 0;
 
+    rx_head = 0;
+    rx_tail = 0;
     slip_rx_in = 0;
     slip_rx_len = 0;
     slip_rx_esc = 0;
@@ -561,13 +586,37 @@ static void uart_apply_pending_baud_now(void)
     irq_unlock(primask);
 }
 
+static void uart_rx_drain(void)
+{
+    while (rx_tail != rx_head) {
+        uint8_t b = rx_ring[(uint16_t)(rx_tail & RX_RING_MASK)];
+        rx_tail = (uint16_t)(rx_tail + 1U);
+        slip_rx_byte(b);
+    }
+}
+
 void UARTE0_IRQHandler(void)
 {
     if (UARTE_EVENTS_ENDRX) {
         uint8_t b;
         UARTE_EVENTS_ENDRX = 0;
-        b = uart_rx_byte;
-        slip_rx_byte(b);
+        b = rx_dma_buf[rx_buf_idx & 1U];
+        rx_buf_idx++;
+        if ((uint16_t)(rx_head - rx_tail) < RX_RING_SIZE) {
+            rx_ring[(uint16_t)(rx_head & RX_RING_MASK)] = b;
+            __asm volatile("" ::: "memory");
+            rx_head = (uint16_t)(rx_head + 1U);
+        } else {
+            stat_slip_rx_overflows++;
+        }
+    }
+    if (UARTE_EVENTS_RXSTARTED) {
+        /* A STARTRX (either explicit or via the ENDRX_STARTRX short) has
+         * just armed reception.  Queue the free landing buffer for the
+         * byte after the one currently being received. */
+        UARTE_EVENTS_RXSTARTED = 0;
+        UARTE_RXD_PTR = (uint32_t)&rx_dma_buf[(rx_buf_idx ^ 1U) & 1U];
+        UARTE_RXD_MAXCNT = 1UL;
     }
     if (UARTE_EVENTS_ENDTX) {
         UARTE_EVENTS_ENDTX = 0;
@@ -582,6 +631,10 @@ void UARTE0_IRQHandler(void)
         UARTE_ERRORSRC = 0xFFFFFFFFUL;
         stat_uart_errors++;
         UARTE_EVENTS_ENDRX = 0;
+        UARTE_EVENTS_RXSTARTED = 0;
+        rx_buf_idx = 0;
+        UARTE_RXD_PTR = (uint32_t)&rx_dma_buf[0];
+        UARTE_RXD_MAXCNT = 1UL;
         UARTE_TASKS_STARTRX = 1;
     }
 }
@@ -2998,7 +3051,7 @@ static void host_handle_frame(const uint8_t *f, uint16_t len)
             memset(r, 0, sizeof(r));
             r[0] = 1U;                    /* extension version */
             r[1] = 2U;                    /* framing protocol version */
-            r[2] = (uint8_t)CMD_QMAX;
+            r[2] = 255U;                  /* u8 max; firmware accepts frames up to 274 B total */
             r[3] = 255U;                  /* max BLE data payload */
             put_le32(r + 4, CAPABILITY_BITS);
             put_le32(r + 8, REPORT_QDEPTH);
@@ -3784,6 +3837,7 @@ int main(void)
 
     for (;;) {
         watchdog_feed();
+        uart_rx_drain();
 
         if (cmd_rd != cmd_wr) {
             process_one_cmd();
@@ -3795,7 +3849,7 @@ int main(void)
             if (pending_baud_active) {
                 uint32_t pm = irq_lock();
                 if (pending_baud_active && !uart_tx_is_idle()) {
-                    __asm volatile("wfi" ::: "memory");
+                    __asm volatile("nop");
                 }
                 irq_unlock(pm);
             }
@@ -3822,7 +3876,7 @@ int main(void)
             if (!send_one_event()) {
                 uint32_t pm = irq_lock();
                 if (event_head != event_tail && tx_active) {
-                    __asm volatile("wfi" ::: "memory");
+                    __asm volatile("nop");
                 }
                 irq_unlock(pm);
             }
@@ -3833,7 +3887,7 @@ int main(void)
             if (!send_one_proto_report()) {
                 uint32_t pm = irq_lock();
                 if (proto_head != proto_tail && tx_active) {
-                    __asm volatile("wfi" ::: "memory");
+                    __asm volatile("nop");
                 }
                 irq_unlock(pm);
             }
@@ -3845,22 +3899,23 @@ int main(void)
                 /* TX ring full: wait for ENDTX to free space. */
                 uint32_t pm = irq_lock();
                 if (report_head != report_tail && tx_active) {
-                    __asm volatile("wfi" ::: "memory");
+                    __asm volatile("nop");
                 }
                 irq_unlock(pm);
             }
             continue;
         }
 
-        /* Sleep until the next radio/UART interrupt. Recheck all wake
-         * conditions with interrupts masked so an interrupt arriving just
-         * before WFI cannot cause a lost wake-up. */
+        /* Busy-poll until the next radio/UART event.  WFI is intentionally
+         * not used: entering/exiting sleep adds latency between the bytes of
+         * a back-to-back 1 Mbaud host command, which can make the 1-byte RX
+         * landing buffers overwrite each other. */
         {
             uint32_t pm = irq_lock();
-            if (cmd_rd == cmd_wr && !pending_baud_active &&
+            if (cmd_rd == cmd_wr && rx_head == rx_tail && !pending_baud_active &&
                 !capture_stop_pending && event_head == event_tail &&
                 proto_head == proto_tail && report_head == report_tail) {
-                __asm volatile("wfi" ::: "memory");
+                __asm volatile("nop");
             }
             irq_unlock(pm);
         }

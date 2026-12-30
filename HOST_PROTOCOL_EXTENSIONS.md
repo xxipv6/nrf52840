@@ -15,13 +15,20 @@ Framing is unchanged: SLIP (`AB` start, `BC` end, `CD` escape: `AC`->AB,
 `[len_lo][len_hi][proto=2][counter_lo][counter_hi][id]` + payload.
 All multibyte integers below are little-endian.
 
+Host->device commands use SnifferAPI proto-1 framing (header
+`[6][len_u8][proto=1][counter_lo][counter_hi][id]`) for payloads up to 255 B.
+For longer command payloads (up to 268 B, e.g. `REQ_TX_RAW` with a full
+251 B PDU), the firmware also accepts proto-2 host framing where `[0..1]`
+is the u16 LE payload length and `[2]=2`; total command frame capacity is
+274 B including the 6-byte header. Device->host responses always use proto-2.
+
 ## Commands (host -> device)
 
 | ID | Name | Request payload | Response ID | Response payload |
 |----|------|-----------------|-------------|------------------|
 | `0x40` | REQ_CAPABILITIES | none | `0x41` | 28 B capability block |
 | `0x42` | REQ_STATUS | none | `0x43` | 48 B status snapshot |
-| `0x44` | REQ_STATS | none | `0x45` | 64 B counters snapshot |
+| `0x44` | REQ_STATS | none | `0x45` | 84 B counters snapshot |
 | `0x46` | RESET_STATS | none | `0x47` | `status` (1 B, 0 = ok) |
 | `0x48` | SET_FILTER | 11 B filter config | `0x49` | 12 B active config + status |
 | `0x4A` | SET_CAPTURE_CFG | 5 B (`u32 limit`, `u8 flags`) | `0x4B` | 6 B active config + status |
@@ -36,7 +43,7 @@ All multibyte integers below are little-endian.
 | `0x5E` | REQ_ESB_TX | 16 B header + payload | `0x5F` | 5 B status + tx_sent |
 
 Existing commands (`REQ_FOLLOW`, `REQ_SCAN_CONT`, `PING_REQ`,
-`SWITCH_BAUD_RATE_REQ`, `REQ_VERSION` -> `"CUSTOM-1.1"`, `REQ_TIMESTAMP`,
+`SWITCH_BAUD_RATE_REQ`, `REQ_VERSION` -> `"CUSTOM-1.3"`, `REQ_TIMESTAMP`,
 `SET_ADV_CHANNEL_HOP_SEQ`, `GO_IDLE`) are unchanged.
 `REQ_VERSION` string is now `CUSTOM-1.3`.
 The crypto key-storage commands (`0x0C`, `0x18`, `0x19`, `0x1A`, `0x1F`) were
@@ -48,7 +55,8 @@ Hosts sending them simply get no response (unknown ID).
 ```
 [0]     extension_version = 1
 [1]     framing_protocol = 2
-[2]     max_command_frame_len = 136
+[2]     max_command_frame_len = 255 (u8 saturated; firmware command buffer
+        actually accepts frames up to 274 bytes including the 6-byte header)
 [3]     max_ble_payload_len = 255
 [4..7]  feature bitmap (u32)
 [8..11] report_queue_depth = 64
@@ -281,6 +289,9 @@ Sends one raw BLE PDU. Three modes selected by `flags`:
 [15]    PDU header byte (S0, e.g. 0x00 ADV_IND, 0x03 SCAN_REQ, 0x04 SCAN_RSP,
         0x05 CONNECT_IND, 0x07 ADV_EXT_IND; data PDU LLID/NESN/SN/MD raw)
 [16]    payload length (<= 37 without bit0; <= 251 with bit0)
+          (17 + payload must fit the 274 B command frame; payloads >238
+          require proto-2 host framing, since proto-1 payload is capped at
+          255 B => max PDU payload 238)
 [17..]  payload bytes
 ```
 
@@ -341,7 +352,8 @@ active connection in `ST_CONN_EVENT_WAIT` or `ST_CONN_NEXT_PACKET`).
         capture (mode 0; 0 = default 95 ~= 150 us TIFS). Ignored for mode 1
         (anchor uses the connection event timing window directly).
 [5]     PDU header byte (LLID/NESN/SN/MD raw; no NESN/SN rewriting)
-[6]     payload length (0..251)
+[6]     payload length (0..251; 7 + payload must fit the 274 B frame;
+          payloads >248 require proto-2 host framing)
 [7..]   payload bytes
 ```
 
